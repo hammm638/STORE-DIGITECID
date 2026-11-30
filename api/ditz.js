@@ -190,6 +190,23 @@ async function shotKeys() {
 const ADMIN = () => process.env.ADMIN_EMAIL || 'ilhamkholif123123@gmail.com';
 /* ---- Arena Game: Perak (RATE = rupiah per 1 perak, MIN = minimal tarik, WDMAX = maksimal tarik per hari, DAILY = batas perak didapat per hari, PER = batas per pengiriman) ---- */
 const ARENA = { RATE: 1, MIN: 500, WDMAX: 1000, DAILY: 1000, PER: 100 };
+/* Pengaturan arena dari panel admin: disimpan di Redis (key arenacfg), hanya admin yang bisa mengubah lewat server. 0 = pakai bawaan ARENA di atas. */
+const ARENA_CFG_DEF = { maint: 0, msg: '', wd: 1, wmin: 0, wmax: 0, cap: 0, rw: 1, ls: 1, ann: '', g: {} };
+const cfgNum = (v, d, mx) => { v = Number(v); return Number.isFinite(v) && v >= 0 ? Math.min(v, mx) : d; };
+function cleanArenaCfg(o) {
+  o = o && typeof o === 'object' ? o : {};
+  const g = {};
+  if (o.g && typeof o.g === 'object') for (const k of Object.keys(o.g).slice(0, 40)) {
+    if (!/^[a-z0-9_]{1,20}$/.test(k)) continue;
+    const x = o.g[k] || {};
+    g[k] = { off: x.off ? 1 : 0, rw: cfgNum(x.rw, 1, 100), ls: cfgNum(x.ls, 1, 100) };
+  }
+  return { maint: o.maint ? 1 : 0, msg: String(o.msg || '').slice(0, 200), wd: (o.wd === 0 || o.wd === false) ? 0 : 1, wmin: Math.floor(cfgNum(o.wmin, 0, 1e7)), wmax: Math.floor(cfgNum(o.wmax, 0, 1e7)), cap: Math.floor(cfgNum(o.cap, 0, 1e7)), rw: cfgNum(o.rw, 1, 100), ls: cfgNum(o.ls, 1, 100), ann: String(o.ann || '').slice(0, 300), g };
+}
+async function arenaCfg() {
+  try { const r = await R('GET', 'arenacfg'); return r ? { ...ARENA_CFG_DEF, ...cleanArenaCfg(JSON.parse(r)) } : { ...ARENA_CFG_DEF }; } catch (e) { return { ...ARENA_CFG_DEF }; }
+}
+const arenaLim = (c) => ({ min: c.wmin > 0 ? c.wmin : ARENA.MIN, wdMax: c.wmax > 0 ? c.wmax : ARENA.WDMAX, daily: c.cap > 0 ? c.cap : ARENA.DAILY });
 
 function pick(b) {
   const server = String(b.server || ''), country = String(b.country || ''), produk = String(b.produk || ''), provider = b.provider === undefined || b.provider === null ? '' : String(b.provider);
@@ -744,13 +761,13 @@ module.exports = async (req, res) => {
       case 'arena_get': {   // saldo perak + riwayat penarikan milik user
         const perak = Number(await R('GET', 'prk:' + u)) || 0, ids = (await R('LRANGE', 'prkw:' + u, 0, 9)) || [], items = [];
         for (const id of ids) { try { const r = JSON.parse(await R('GET', 'prkq:' + id)); if (r) items.push(r); } catch (e) { /* lewati */ } }
-        const wdUsed = Number(await R('GET', 'prkwd:' + u + ':' + dayWIB(Date.now()))) || 0;
-        return send(200, { perak, items, rate: ARENA.RATE, min: ARENA.MIN, daily: ARENA.DAILY, wdMax: ARENA.WDMAX, wdLeft: Math.max(0, ARENA.WDMAX - wdUsed), admin: isAdm });
+        const wdUsed = Number(await R('GET', 'prkwd:' + u + ':' + dayWIB(Date.now()))) || 0, cfg = await arenaCfg(), L = arenaLim(cfg);
+        return send(200, { perak, items, rate: ARENA.RATE, min: L.min, daily: L.daily, wdMax: L.wdMax, wdLeft: Math.max(0, L.wdMax - wdUsed), admin: isAdm, cfg });
       }
       case 'arena_add': {   // perak dari hasil game, dibatasi per kirim dan per hari
         const n = Math.floor(Number(b.n));
         if (!(n >= 1 && n <= ARENA.PER)) throw new HttpErr(400, 'Jumlah perak tidak valid');
-        const dk = 'prkd:' + u + ':' + dayWIB(Date.now()), used = Number(await R('GET', dk)) || 0, add = Math.max(0, Math.min(n, ARENA.DAILY - used));
+        const dk = 'prkd:' + u + ':' + dayWIB(Date.now()), used = Number(await R('GET', dk)) || 0, add = Math.max(0, Math.min(n, arenaLim(await arenaCfg()).daily - used));
         if (add > 0) { await R('INCRBY', dk, add); await R('EXPIRE', dk, 172800); }
         const perak = add > 0 ? await R('INCRBY', 'prk:' + u, add) : (Number(await R('GET', 'prk:' + u)) || 0);
         return send(200, { added: add, perak });
@@ -763,10 +780,11 @@ module.exports = async (req, res) => {
         return send(200, { taken, perak: left });
       }
       case 'arena_wd': {   // ajukan tarik ke saldo: perak dipotong dulu, saldo baru bertambah setelah admin setuju
-        const n = Math.floor(Number(b.amount));
-        if (!(n >= ARENA.MIN)) throw new HttpErr(400, 'Minimal tarik ' + ARENA.MIN + ' perak');
+        const n = Math.floor(Number(b.amount)), cfg = await arenaCfg(), L = arenaLim(cfg);
+        if (!cfg.wd && !isAdm) throw new HttpErr(403, 'Penarikan sedang ditutup admin');
+        if (!(n >= L.min)) throw new HttpErr(400, 'Minimal tarik ' + L.min + ' perak');
         const wdk = 'prkwd:' + u + ':' + dayWIB(Date.now()), wdUsed = Number(await R('GET', wdk)) || 0;
-        if (wdUsed + n > ARENA.WDMAX) throw new HttpErr(400, 'Batas tarik harian ' + ARENA.WDMAX + ' perak (sisa hari ini ' + Math.max(0, ARENA.WDMAX - wdUsed) + ')');
+        if (wdUsed + n > L.wdMax) throw new HttpErr(400, 'Batas tarik harian ' + L.wdMax + ' perak (sisa hari ini ' + Math.max(0, L.wdMax - wdUsed) + ')');
         const left = await R('DECRBY', 'prk:' + u, n);
         if (left < 0) { await R('INCRBY', 'prk:' + u, n); throw new HttpErr(400, 'Perak kamu tidak cukup'); }
         const id = 'w' + Date.now().toString(36) + crypto.randomBytes(3).toString('hex'), rec = { id, u, n, rp: n * ARENA.RATE, st: 'pending', t: Date.now(), d: dayWIB(Date.now()) };
@@ -776,6 +794,16 @@ module.exports = async (req, res) => {
         await R('LPUSH', 'prkl', id); await R('LTRIM', 'prkl', 0, 199);
         await auditLog('Permintaan tarik perak ' + u + ': ' + n + ' perak = Rp ' + rec.rp);
         return send(200, { perak: left, item: rec });
+      }
+      case 'arena_cfg': {   // pengaturan arena (maintenance, pengali, pengumuman) untuk semua pemain
+        return send(200, { cfg: await arenaCfg() });
+      }
+      case 'admin_arena_cfg': {   // simpan pengaturan arena, hanya admin
+        adminOnly();
+        const cfg = cleanArenaCfg(b.cfg);
+        await R('SET', 'arenacfg', JSON.stringify(cfg));
+        await auditLog('Ubah pengaturan arena: minimal tarik ' + (cfg.wmin || 'bawaan') + ', maks tarik/hari ' + (cfg.wmax || 'bawaan') + ', maks perak/hari ' + (cfg.cap || 'bawaan') + (cfg.maint ? ', maintenance ON' : ''));
+        return send(200, { cfg });
       }
       case 'admin_arena_list': {
         adminOnly();
