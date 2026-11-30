@@ -188,6 +188,8 @@ async function shotKeys() {
   return [SHOT_KEY()];
 }
 const ADMIN = () => process.env.ADMIN_EMAIL || 'ilhamkholif123123@gmail.com';
+/* ---- Arena Game: Perak (RATE = rupiah per 1 perak, MIN = minimal tarik, WDMAX = maksimal tarik per hari, DAILY = batas perak didapat per hari, PER = batas per pengiriman) ---- */
+const ARENA = { RATE: 1, MIN: 500, WDMAX: 1000, DAILY: 1000, PER: 100 };
 
 function pick(b) {
   const server = String(b.server || ''), country = String(b.country || ''), produk = String(b.produk || ''), provider = b.provider === undefined || b.provider === null ? '' : String(b.provider);
@@ -568,6 +570,143 @@ const X = makeExt({
   fail: (status, code, msg) => new HttpErr(status, msg)
 });
 
+/* ================= BOT TELEGRAM ADMIN (webhook, jalan di file ini) =================
+   1) Isi TG_ADMINS dengan ID Telegram admin (kirim /myid ke bot untuk tahu ID-nya).
+   2) Sekali saja, buka: https://DOMAINMU/api/ditz?tgsetup=1&secret=ISI_CRON_SECRET  -> webhook + daftar command terpasang.
+   Batas perak bisa diubah lewat bot (disimpan di database), tanpa edit file lagi. */
+const TG_ADMINS = () => [];   // contoh: [123456789, 987654321]
+const TG_SECRET = () => crypto.createHash('sha256').update('tgwh:' + TG_TOKEN()).digest('hex').slice(0, 48);
+async function tgApi(method, body) {
+  const r = await fetch('https://api.telegram.org/bot' + TG_TOKEN() + '/' + method, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+  return r.json().catch(() => ({}));
+}
+// batas perak efektif = bawaan ARENA <- pengaturan permanen <- pengaturan sementara (berlaku sampai tanggal WIB tertentu)
+async function arenaCfg() {
+  let c = {}, t = null;
+  try { c = JSON.parse((await R('GET', 'arena:cfg')) || '{}') || {}; } catch (e) { /* pakai bawaan */ }
+  try { t = JSON.parse((await R('GET', 'arena:tmp')) || 'null'); } catch (e) { /* abaikan */ }
+  const out = { ...ARENA, ...c };
+  if (t && t.until >= dayWIB(Date.now())) { for (const k of ['DAILY', 'WDMAX']) if (t[k] != null) out[k] = t[k]; out.until = t.until; }
+  return out;
+}
+async function arenaDecide(id, ok) {   // setuju = saldo user bertambah, tolak = perak dikembalikan
+  if (!/^w[a-z0-9]{6,30}$/.test(id)) throw new HttpErr(400, 'ID tidak valid');
+  if ((await R('SETNX', 'prkx:' + id, '1')) !== 1) throw new HttpErr(409, 'Permintaan sudah diproses');
+  const r = JSON.parse((await R('GET', 'prkq:' + id)) || 'null');
+  if (!r || r.st !== 'pending') throw new HttpErr(404, 'Permintaan tidak ditemukan');
+  if (ok) { r.st = 'ok'; await credit(r.u, r.rp); } else { r.st = 'no'; await R('INCRBY', 'prk:' + r.u, r.n); if (r.d) await R('DECRBY', 'prkwd:' + r.u + ':' + r.d, r.n); }
+  r.dt = Date.now();
+  await R('SET', 'prkq:' + id, JSON.stringify(r));
+  await auditLog((ok ? 'Setujui' : 'Tolak') + ' tarik perak ' + r.u + ': ' + r.n + ' perak (Rp ' + r.rp + ')');
+  return r;
+}
+const TG_CMDS = [
+  ['start', 'Menu bot'], ['help', 'Daftar perintah'], ['myid', 'Lihat ID Telegram kamu'],
+  ['listpending', 'Penarikan menunggu persetujuan'], ['config', 'Pengaturan perak saat ini'],
+  ['setperak', 'Batas harian tarik & dapat: /setperak 1000 2 (2 hari)'],
+  ['setmaxtarik', 'Maks tarik/hari: /setmaxtarik 1000 [hari]'], ['setmaxdapat', 'Maks perak didapat/hari: /setmaxdapat 1000 [hari]'],
+  ['setmin', 'Minimal tarik: /setmin 500'], ['setrate', 'Rupiah per 1 perak: /setrate 1'], ['resetperak', 'Kembalikan ke bawaan'],
+  ['cekperak', 'Cek perak user: /cekperak email'], ['tambahperak', '/tambahperak email jumlah'], ['kurangperak', '/kurangperak email jumlah'],
+  ['stats', 'Ringkasan penarikan']
+];
+const TG_ADMIN_ONLY = new Set(['listpending', 'config', 'setperak', 'setmaxtarik', 'setmaxdapat', 'setmin', 'setrate', 'resetperak', 'cekperak', 'tambahperak', 'kurangperak', 'stats', 'decide']);
+async function tgBot(upd, headers) {
+  if (String((headers || {})['x-telegram-bot-api-secret-token'] || '') !== TG_SECRET()) throw new HttpErr(401, 'Tidak diizinkan');
+  const cb = upd.callback_query, msg = upd.message || (cb && cb.message);
+  if (!msg || !msg.chat) return { ok: true };
+  const from = (cb ? cb.from : upd.message.from) || {}, chat = msg.chat.id;
+  const admin = TG_ADMINS().map(Number).includes(Number(from.id));
+  const say = (text, kb) => tgApi('sendMessage', { chat_id: chat, text, parse_mode: 'HTML', disable_web_page_preview: true, ...(kb ? { reply_markup: { inline_keyboard: kb } } : {}) });
+  const num = (x) => { const n = Math.floor(Number(x)); return Number.isFinite(n) ? n : NaN; };
+  const menu = () => admin
+    ? [[{ text: '📋 Pending tarik', callback_data: 'listpending', style: 'primary' }, { text: '⚙️ Pengaturan', callback_data: 'config' }], [{ text: '📊 Statistik', callback_data: 'stats' }, { text: '❓ Bantuan', callback_data: 'help' }]]
+    : [[{ text: '🆔 ID Telegram saya', callback_data: 'myid' }]];
+  const setLimit = async (fields, n, hari, label) => {
+    if (!(n >= 1 && n <= 10000000)) throw new HttpErr(400, 'Jumlah tidak valid');
+    if (hari !== undefined && !(hari >= 1 && hari <= 365)) throw new HttpErr(400, 'Jumlah hari 1-365');
+    if (hari === undefined) {
+      let c = {}; try { c = JSON.parse((await R('GET', 'arena:cfg')) || '{}') || {}; } catch (e) { /* kosong */ }
+      for (const k of fields) c[k] = n;
+      await R('SET', 'arena:cfg', JSON.stringify(c));
+      await auditLog('Bot: ' + label + ' = ' + n + ' (permanen)');
+      return '✅ ' + label + ' diset <b>' + n + ' perak</b> (permanen)';
+    }
+    const until = dayWIB(Date.now() + (hari - 1) * 86400000);
+    let t = null; try { t = JSON.parse((await R('GET', 'arena:tmp')) || 'null'); } catch (e) { /* kosong */ }
+    t = t && t.until === until ? t : { until };
+    for (const k of fields) t[k] = n;
+    await R('SET', 'arena:tmp', JSON.stringify(t));
+    await auditLog('Bot: ' + label + ' = ' + n + ' sampai ' + until);
+    return '✅ ' + label + ' diset <b>' + n + ' perak</b> selama <b>' + hari + ' hari</b> (sampai ' + until + ' WIB), setelah itu kembali ke pengaturan biasa';
+  };
+  const userKey = (x) => { const k = kEmail(x); if (!/^[a-z0-9_]{3,120}$/.test(k)) throw new HttpErr(400, 'Email/ID user tidak valid'); return k; };
+  const pendingList = async () => { const ids = (await R('LRANGE', 'prkl', 0, 59)) || [], out = []; for (const id of ids) { try { const r = JSON.parse(await R('GET', 'prkq:' + id)); if (r) out.push(r); } catch (e) { /* lewati */ } } return out; };
+
+  let name = '', args = [];
+  if (cb) {
+    const d = String(cb.data || ''); await tgApi('answerCallbackQuery', { callback_query_id: cb.id });
+    if (/^(ok|no):w[a-z0-9]+$/.test(d)) { name = 'decide'; args = d.split(':'); } else name = d;
+  } else {
+    const m = String(upd.message.text || '').trim().match(/^\/([a-zA-Z_]+)(?:@\w+)?(?:\s+([\s\S]*))?$/);
+    if (!m) return { ok: true };
+    name = m[1].toLowerCase(); args = (m[2] || '').split(/\s+/).filter(Boolean);
+  }
+  try {
+    if (TG_ADMIN_ONLY.has(name) && !admin) { await say('⛔ Khusus admin.\nID Telegram kamu: <code>' + hesc(from.id) + '</code>\nMinta owner memasukkannya ke <code>TG_ADMINS</code>.'); return { ok: true }; }
+    const A = await arenaCfg();
+    switch (name) {
+      case 'start': await say('👋 <b>Bot Arena Game</b>\nKelola perak, penarikan, dan batas harian.' + (admin ? '\n\n🔑 Kamu login sebagai <b>admin</b>.' : '\n\nBot ini khusus admin toko.'), menu()); break;
+      case 'help': await say('<b>Perintah</b>\n' + TG_CMDS.map((c) => '/' + c[0] + ' — ' + hesc(c[1])).join('\n')); break;
+      case 'myid': await say('🆔 ID Telegram kamu: <code>' + hesc(from.id) + '</code>'); break;
+      case 'config': await say('<b>⚙️ Pengaturan perak</b>\n1 perak = ' + rp(A.RATE) + '\nMinimal tarik: <b>' + A.MIN + '</b> perak\nMaks tarik/hari: <b>' + A.WDMAX + '</b> perak\nMaks perak didapat/hari: <b>' + A.DAILY + '</b> perak\nMaks per kirim: ' + A.PER + (A.until ? '\n⏳ Batas harian sementara sampai <b>' + A.until + '</b> WIB' : '')); break;
+      case 'setperak': {
+        const n = num(args[0]), h = args[1] === undefined ? undefined : num(args[1]);
+        if (!(n >= 1)) { await say('Format: <code>/setperak 1000 2</code>\n= batas tarik &amp; dapat 1000 perak/hari selama 2 hari.\nTanpa hari = permanen: <code>/setperak 1000</code>'); break; }
+        await say(await setLimit(['DAILY', 'WDMAX'], n, h, 'Batas harian (tarik &amp; dapat)')); break;
+      }
+      case 'setmaxtarik': case 'setmaxdapat': {
+        const n = num(args[0]), h = args[1] === undefined ? undefined : num(args[1]), tarik = name === 'setmaxtarik';
+        if (!(n >= 1)) { await say('Format: <code>/' + name + ' 1000 [hari]</code>'); break; }
+        await say(await setLimit([tarik ? 'WDMAX' : 'DAILY'], n, h, tarik ? 'Maks tarik/hari' : 'Maks perak didapat/hari')); break;
+      }
+      case 'setmin': case 'setrate': {
+        const n = num(args[0]), key = name === 'setmin' ? 'MIN' : 'RATE';
+        if (!(n >= 1 && n <= 10000000)) { await say('Format: <code>/' + name + ' ' + (key === 'MIN' ? '500' : '1') + '</code>'); break; }
+        let c = {}; try { c = JSON.parse((await R('GET', 'arena:cfg')) || '{}') || {}; } catch (e) { /* kosong */ }
+        c[key] = n; await R('SET', 'arena:cfg', JSON.stringify(c)); await auditLog('Bot: ' + key + ' = ' + n);
+        await say('✅ ' + (key === 'MIN' ? 'Minimal tarik' : '1 perak') + ' = <b>' + (key === 'MIN' ? n + ' perak' : rp(n)) + '</b>'); break;
+      }
+      case 'resetperak': await R('DEL', 'arena:cfg'); await R('DEL', 'arena:tmp'); await auditLog('Bot: reset pengaturan perak'); await say('♻️ Pengaturan perak dikembalikan ke bawaan (min ' + ARENA.MIN + ', tarik ' + ARENA.WDMAX + '/hari, dapat ' + ARENA.DAILY + '/hari, 1 perak = ' + rp(ARENA.RATE) + ')'); break;
+      case 'listpending': {
+        const p = (await pendingList()).filter((r) => r.st === 'pending');
+        if (!p.length) { await say('✅ Tidak ada penarikan yang menunggu.'); break; }
+        for (const r of p.slice(0, 10)) await say('🧾 <b>Tarik perak</b>\n👤 <code>' + hesc(r.u) + '</code>\n🪙 ' + r.n + ' perak = <b>' + rp(r.rp) + '</b>\n🕒 ' + new Date(r.t).toLocaleString('id-ID', { timeZone: 'Asia/Jakarta' }) + ' WIB\n🆔 <code>' + r.id + '</code>', [[{ text: '✅ Setujui', callback_data: 'ok:' + r.id, style: 'success' }, { text: '❌ Tolak', callback_data: 'no:' + r.id, style: 'danger' }]]);
+        if (p.length > 10) await say('…dan ' + (p.length - 10) + ' lagi. Proses dulu yang di atas lalu /listpending lagi.');
+        break;
+      }
+      case 'decide': { const r = await arenaDecide(args[1], args[0] === 'ok'); await say((r.st === 'ok' ? '✅ Disetujui' : '❌ Ditolak') + ': <code>' + hesc(r.u) + '</code> ' + r.n + ' perak (' + rp(r.rp) + ')' + (r.st === 'ok' ? '\nSaldo user bertambah.' : '\nPerak dikembalikan.')); break; }
+      case 'cekperak': {
+        const k = userKey(args[0]), day = dayWIB(Date.now());
+        const [p, got, wd] = await Promise.all([R('GET', 'prk:' + k), R('GET', 'prkd:' + k + ':' + day), R('GET', 'prkwd:' + k + ':' + day)]);
+        await say('👤 <code>' + hesc(k) + '</code>\n🪙 Perak: <b>' + (Number(p) || 0) + '</b>\n📥 Didapat hari ini: ' + (Number(got) || 0) + ' / ' + A.DAILY + '\n📤 Ditarik hari ini: ' + (Number(wd) || 0) + ' / ' + A.WDMAX + '\n💰 Saldo toko: ' + rp(await bal(k))); break;
+      }
+      case 'tambahperak': case 'kurangperak': {
+        const k = userKey(args[0]), n = num(args[1]);
+        if (!(n >= 1 && n <= 10000000)) { await say('Format: <code>/' + name + ' email jumlah</code>'); break; }
+        let left = name === 'tambahperak' ? await R('INCRBY', 'prk:' + k, n) : await R('DECRBY', 'prk:' + k, n);
+        if (left < 0) { await R('INCRBY', 'prk:' + k, -left); left = 0; }
+        await auditLog('Bot: ' + name + ' ' + k + ' ' + n); await say('✅ Perak <code>' + hesc(k) + '</code> sekarang <b>' + left + '</b>'); break;
+      }
+      case 'stats': {
+        const all = await pendingList(), day = dayWIB(Date.now()), pend = all.filter((r) => r.st === 'pending'), okToday = all.filter((r) => r.st === 'ok' && r.dt && dayWIB(r.dt) === day);
+        await say('📊 <b>Ringkasan penarikan</b>\n⏳ Menunggu: <b>' + pend.length + '</b> (' + rp(pend.reduce((a, r) => a + r.rp, 0)) + ')\n✅ Disetujui hari ini: <b>' + okToday.length + '</b> (' + rp(okToday.reduce((a, r) => a + r.rp, 0)) + ')\n(dihitung dari 200 permintaan terakhir)'); break;
+      }
+      default: await say('Perintah tidak dikenal. Ketik /help', menu());
+    }
+  } catch (e) { await say('⚠️ ' + hesc(e.message || 'Gagal')); }
+  return { ok: true };
+}
+
 module.exports = async (req, res) => {
   res.setHeader('Content-Type', 'application/json; charset=utf-8');
   const send = (c, o) => { res.statusCode = c; res.end(JSON.stringify(o)); };
@@ -580,6 +719,16 @@ module.exports = async (req, res) => {
       const given = String((req.headers && req.headers.authorization) || '').replace(/^Bearer\s+/i, '') || String(req.query.secret || '');
       if (given !== sec) throw new HttpErr(401, 'Tidak diizinkan');
       return send(200, { ...(await cronRefund()), ...(await X.cronPending().catch(() => ({}))) });
+    }
+    if (req.method === 'GET' && req.query && req.query.tgsetup) {   // pasang webhook bot Telegram sekali
+      const sec = process.env.CRON_SECRET;
+      if (!sec) throw new HttpErr(500, 'CRON_SECRET belum diisi di Vercel');
+      const given = String((req.headers && req.headers.authorization) || '').replace(/^Bearer\s+/i, '') || String(req.query.secret || '');
+      if (given !== sec) throw new HttpErr(401, 'Tidak diizinkan');
+      if (!WEB_URL()) throw new HttpErr(500, 'WEB_URL belum diisi');
+      const wh = await tgApi('setWebhook', { url: WEB_URL().replace(/\/+$/, '') + '/api/ditz', secret_token: TG_SECRET(), allowed_updates: ['message', 'callback_query'], drop_pending_updates: true });
+      const cm = await tgApi('setMyCommands', { commands: TG_CMDS.map((c) => ({ command: c[0], description: c[1].slice(0, 250) })) });
+      return send(200, { webhook: wh, commands: cm });
     }
     if (req.method === 'GET') {
       const q = req.query || {}, path = String(q.path || '');
@@ -599,6 +748,7 @@ module.exports = async (req, res) => {
     if (req.method !== 'POST') throw new HttpErr(405, 'Method tidak didukung');
 
     const b = typeof req.body === 'string' ? JSON.parse(req.body || '{}') : (req.body || {});
+    if (b.update_id !== undefined) return send(200, await tgBot(b, req.headers));   // pesan dari bot Telegram
     const u = String(b.user || ''), tok = String(b.tok || '');
     if (!/^[a-z0-9_]{3,120}$/.test(u) || !/^[a-f0-9]{32}$/.test(tok)) throw new HttpErr(401, 'Sesi tidak valid, login ulang');
     const h = crypto.createHash('sha256').update(tok).digest('hex');
@@ -738,6 +888,52 @@ module.exports = async (req, res) => {
         const left = await R('DECRBY', 'bal:' + u, price);
         if (left < 0) { await credit(u, price); throw new HttpErr(400, 'Saldo tidak cukup'); }
         return send(200, { balance: left, price, name: p.name });
+      }
+      case 'arena_get': { const A = await arenaCfg();   // saldo perak + riwayat penarikan milik user
+        const perak = Number(await R('GET', 'prk:' + u)) || 0, ids = (await R('LRANGE', 'prkw:' + u, 0, 9)) || [], items = [];
+        for (const id of ids) { try { const r = JSON.parse(await R('GET', 'prkq:' + id)); if (r) items.push(r); } catch (e) { /* lewati */ } }
+        const wdUsed = Number(await R('GET', 'prkwd:' + u + ':' + dayWIB(Date.now()))) || 0;
+        return send(200, { perak, items, rate: A.RATE, min: A.MIN, daily: A.DAILY, wdMax: A.WDMAX, wdLeft: Math.max(0, A.WDMAX - wdUsed), admin: isAdm });
+      }
+      case 'arena_add': { const A = await arenaCfg();   // perak dari hasil game, dibatasi per kirim dan per hari
+        const n = Math.floor(Number(b.n));
+        if (!(n >= 1 && n <= A.PER)) throw new HttpErr(400, 'Jumlah perak tidak valid');
+        const dk = 'prkd:' + u + ':' + dayWIB(Date.now()), used = Number(await R('GET', dk)) || 0, add = Math.max(0, Math.min(n, A.DAILY - used));
+        if (add > 0) { await R('INCRBY', dk, add); await R('EXPIRE', dk, 172800); }
+        const perak = add > 0 ? await R('INCRBY', 'prk:' + u, add) : (Number(await R('GET', 'prk:' + u)) || 0);
+        return send(200, { added: add, perak });
+      }
+      case 'arena_sub': { const A = await arenaCfg();   // perak berkurang saat kalah (tidak bisa di bawah 0)
+        const n = Math.floor(Number(b.n));
+        if (!(n >= 1 && n <= A.PER)) throw new HttpErr(400, 'Jumlah perak tidak valid');
+        let left = await R('DECRBY', 'prk:' + u, n), taken = n;
+        if (left < 0) { taken = n + left; await R('INCRBY', 'prk:' + u, -left); left = 0; }
+        return send(200, { taken, perak: left });
+      }
+      case 'arena_wd': { const A = await arenaCfg();   // ajukan tarik ke saldo: perak dipotong dulu, saldo baru bertambah setelah admin setuju
+        const n = Math.floor(Number(b.amount));
+        if (!(n >= A.MIN)) throw new HttpErr(400, 'Minimal tarik ' + A.MIN + ' perak');
+        const wdk = 'prkwd:' + u + ':' + dayWIB(Date.now()), wdUsed = Number(await R('GET', wdk)) || 0;
+        if (wdUsed + n > A.WDMAX) throw new HttpErr(400, 'Batas tarik harian ' + A.WDMAX + ' perak (sisa hari ini ' + Math.max(0, A.WDMAX - wdUsed) + ')');
+        const left = await R('DECRBY', 'prk:' + u, n);
+        if (left < 0) { await R('INCRBY', 'prk:' + u, n); throw new HttpErr(400, 'Perak kamu tidak cukup'); }
+        const id = 'w' + Date.now().toString(36) + crypto.randomBytes(3).toString('hex'), rec = { id, u, n, rp: n * A.RATE, st: 'pending', t: Date.now(), d: dayWIB(Date.now()) };
+        await R('SET', 'prkq:' + id, JSON.stringify(rec));
+        await R('INCRBY', wdk, n); await R('EXPIRE', wdk, 172800);
+        await R('LPUSH', 'prkw:' + u, id); await R('LTRIM', 'prkw:' + u, 0, 29);
+        await R('LPUSH', 'prkl', id); await R('LTRIM', 'prkl', 0, 199);
+        await auditLog('Permintaan tarik perak ' + u + ': ' + n + ' perak = Rp ' + rec.rp);
+        return send(200, { perak: left, item: rec });
+      }
+      case 'admin_arena_list': {
+        adminOnly();
+        const ids = (await R('LRANGE', 'prkl', 0, 59)) || [], items = [];
+        for (const id of ids) { try { const r = JSON.parse(await R('GET', 'prkq:' + id)); if (r) items.push(r); } catch (e) { /* lewati */ } }
+        return send(200, { items });
+      }
+      case 'admin_arena_decide': {   // setuju = saldo user bertambah, tolak = perak dikembalikan
+        adminOnly();
+        return send(200, { item: await arenaDecide(String(b.id || ''), !!b.ok) });
       }
       case 'admin_balance': {
         adminOnly();
