@@ -574,7 +574,7 @@ const X = makeExt({
    1) Isi TG_ADMINS dengan ID Telegram admin (kirim /myid ke bot untuk tahu ID-nya).
    2) Sekali saja, buka: https://DOMAINMU/api/ditz?tgsetup=1&secret=ISI_CRON_SECRET  -> webhook + daftar command terpasang.
    Batas perak bisa diubah lewat bot (disimpan di database), tanpa edit file lagi. */
-const TG_ADMINS = () => [];   // contoh: [123456789, 987654321]
+const TG_ADMINS = () => [8249036559];   // contoh: [123456789, 987654321]
 const TG_SECRET = () => crypto.createHash('sha256').update('tgwh:' + TG_TOKEN()).digest('hex').slice(0, 48);
 async function tgApi(method, body) {
   const r = await fetch('https://api.telegram.org/bot' + TG_TOKEN() + '/' + method, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
