@@ -5,7 +5,7 @@ const MARKUP = () => Number(process.env.DITZ_MARKUP || 0);
 const RURL = () => 'https://striking-macaque-209704.upstash.io';
 const RTOK = () => 'gQAAAAAAAzMoAAIgcDIzOWE4YzMwMzhmMWQ0MDczOTJmZjdkYWJhMGZkMjFhNA';
 /* ---- Konfigurasi log channel Telegram (isi langsung di sini, tanpa .env). Dikosongkan = log dimatikan ---- */
-const TG_TOKEN = () => '9228073027:AAHoSvSdFnvTN85YkJl1Y5aFeqECkW6bWhc';   // token bot dari @BotFather, contoh '123456:ABC-DEF...'
+const TG_TOKEN = () => '9138433955:AAH-SiCoNlkKqyB2hI2hcdZ8_EpM2WsuAv4';   // token bot dari @BotFather, contoh '123456:ABC-DEF...'
 const TG_LOG = () => '@Informationordernokos';     // id channel '-100xxxxxxxxxx' atau '@namachannel' (bot harus admin channel)
 const WEB_URL = () => 'https://store-digitecid.vercel.app';    // alamat webmu, contoh 'https://namaweb.vercel.app'
 const READ = new Set(['countries', 'services', 'operators', 'otpwa-services', 'shopee-countries', 'tg-countries']);
